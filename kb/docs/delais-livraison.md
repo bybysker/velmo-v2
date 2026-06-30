@@ -1,6 +1,6 @@
 # Délais de livraison
 
-Une fois la commande préparée et expédiée, comptez :
+Le délai de livraison, une fois la commande préparée et expédiée, est de :
 
 - France : J+2 (environ 2 jours ouvrés)
 - Union européenne : J+5

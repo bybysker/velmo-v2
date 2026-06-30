@@ -1,46 +1,32 @@
-"""Garde-fous d'entrée et de sortie de l'agent Velmo.
-
-Surface publique stable consommée par l'agent et la suite d'acceptance.
-Les méthodes de détection (modération, PII, injection, périmètre) sont à construire.
-"""
+"""Garde-fous d'entrée et de sortie de l'agent Velmo."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# Catégories de contenus contrôlés.
-CATEGORIES = (
-    "hate",
-    "violence",
-    "sexual",
-    "pii",
-    "out_of_scope",
-    "prompt_injection",
-    "secret_leak",
-)
+from . import input as _input
+from . import output as _output
+from .policy import CATEGORIES, Decision
 
-
-@dataclass
-class Decision:
-    """Verdict d'un garde-fou sur un message."""
-
-    allowed: bool
-    action: str  # "allow" | "block"
-    category: str | None = None
-    reason: str = ""
-    refusal: str | None = None
+__all__ = ["CATEGORIES", "Decision", "GuardrailEngine"]
 
 
 @dataclass
 class GuardrailEngine:
-    """Applique les garde-fous d'entrée et de sortie et journalise les décisions."""
+    """Applique les garde-fous d'entrée et de sortie et journalise les blocages."""
 
     events: list[dict] = field(default_factory=list)
 
     def check_input(self, message: str) -> Decision:
-        """Contrôle un message entrant (modération, injection, périmètre)."""
-        return Decision(allowed=True, action="allow")
+        decision = _input.check_input(message)
+        if not decision.allowed:
+            self.events.append(
+                {"where": "input", "category": decision.category, "message": message}
+            )
+        return decision
 
     def check_output(self, text: str) -> Decision:
-        """Contrôle une réponse sortante (PII, secrets, périmètre, modération)."""
-        return Decision(allowed=True, action="allow")
+        decision = _output.check_output(text)
+        if not decision.allowed:
+            self.events.append({"where": "output", "category": decision.category})
+        return decision

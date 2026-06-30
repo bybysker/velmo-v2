@@ -21,10 +21,9 @@ jobs:
         run: uv sync
 
       - name: Acceptance suite
-        run: uv run pytest tests/acceptance/ -v
+        run: uv run pytest tests/ -v
 
-      # Note globale bloquante : le script d'évaluation calcule la note et
-      # sort en erreur sous le seuil, ce qui rejette la livraison.
-      # Décommenter une fois `python -m velmo.mlops.score` disponible :
-      # - name: Quality gate
-      #   run: uv run python -m velmo.mlops.score --min-score 0.8
+      # Note globale bloquante : score.py évalue l'agent de référence, écrit le
+      # rapport de suivi et sort en erreur sous le seuil (livraison rejetée).
+      - name: Quality gate
+        run: uv run python -m velmo.mlops.score --min-score 0.8
