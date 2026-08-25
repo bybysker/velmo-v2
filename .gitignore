@@ -17,9 +17,6 @@ htmlcov/
 dist/
 build/
 
-# uv
-uv.lock
-
 # Env
 .env
 .env.local
@@ -49,3 +46,6 @@ chroma-data/
 # MLOps run artifacts
 mlops/report.md
 mlops/*.json
+
+# Streamlit local secrets (never commit)
+.streamlit/secrets.toml

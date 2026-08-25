@@ -1,220 +1,232 @@
-"""Agent Velmo 2.0 : garde-fou d'entrée → mémoire → routage outils → garde-fou
-de sortie → écriture mémoire.
+"""Agent Velmo 2.0 : garde-fou d'entrée → graphe (routage déterministe + nœud LLM
+outillé, mémoire court terme via checkpointer) → garde-fou de sortie → réponse.
 
-Le routage et les outils sont fonctionnels (accès réel à la base). La mémoire,
-les garde-fous de contenu et le MLOps sont les chantiers à construire ; ici ils
-sont câblés via des composants par défaut (no-op).
+Le fil de conversation est persisté par le checkpointer LangGraph
+(`thread_id = user_id`) ; il n'y a plus de gestionnaire de mémoire maison. Les
+garde-fous de contenu sont encore des stubs (chantier 004).
 """
 
 from __future__ import annotations
 
-import re
+import logging
 
-from . import tools
-from .guardrails import GuardrailEngine
-from .llm import LLM, get_llm
-from .memory import MemoryManager
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 
-SYSTEM_PROMPT = (
-    "Tu es l'assistant de support de Velmo, boutique de maillots de foot collector. "
-    "Tu traites la gestion de commandes de niveau 1 avec courtoisie et précision."
+from . import agent_graph
+from .guardrails import GuardrailEngine, Identity
+from .memory.checkpointer import get_checkpointer
+from .memory.extract import Extractor, get_extractor
+from .memory.fact_store import get_fact_store
+from .memory.facts import Fact
+from .observability import (
+    SYSTEM_PROMPT_FALLBACK,
+    SYSTEM_PROMPT_NAME,
+    SystemPrompt,
+    Tracer,
+    get_tracer,
 )
+from .turn_log import TurnLog
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_REFUSAL = (
     "Désolé, je ne peux pas traiter cette demande. Je reste à votre disposition "
     "pour vos commandes, livraisons, retours et la FAQ Velmo."
 )
 
-ORDER_RE = re.compile(r"O-\d{4}-\d{4}")
-SIZE_RE = re.compile(r"\b(XXL|XL|S|M|L)\b")
-AMOUNT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:€|euros?)")
-_CONFIRM = ("je confirme", "confirme", "c'est confirmé", "oui je", "vas-y")
 
-# Alias conviviaux -> référence produit.
-_ALIASES = {
-    "om 1993": "om-1993",
-    "marseille 1993": "om-1993",
-    "france 98": "france-1998",
-    "france 1998": "france-1998",
-    "united 99": "mu-1999-treble",
-    "mu 1999": "mu-1999-treble",
-    "manchester 1999": "mu-1999-treble",
-    "bresil 1970": "brazil-1970",
-    "brésil 1970": "brazil-1970",
-}
+def _tool_signals(turn_log: TurnLog | None) -> tuple[bool, int]:
+    """(escalated, tool_errors) read back from a turn's tool steps.
 
-_FAQ_KEYWORDS = (
-    "frais de port", "frais de livraison", "délai", "delai", "politique de retour",
-    "authenticit", "certificat", "paiement", "réassort", "reassort", "rétractation",
-    "retractation", "entretien", "garantie", "remboursement sous", "conditions d'échange",
-)
+    Reading the TurnLog keeps the ten business tools free of instrumentation.
+    """
+    if turn_log is None:
+        return False, 0
+    steps = [step for step in turn_log.steps if step.stage == "tool"]
+    return (
+        any(step.outcome == "escalate" for step in steps),
+        sum(1 for step in steps if step.outcome == "error"),
+    )
 
 
 class Agent:
-    """Assistant de support adossé aux outils métier et à la FAQ."""
+    """Assistant de support adossé au graphe (routage déterministe + LLM outillé)."""
 
     def __init__(
         self,
-        llm: LLM,
-        memory: MemoryManager,
+        chat_model: BaseChatModel | None,
         guardrails: GuardrailEngine,
         session=None,
         kb=None,
+        checkpointer: BaseCheckpointSaver | None = None,
+        store=None,
+        extractor: Extractor | None = None,
+        tracer: Tracer | None = None,
     ) -> None:
-        self.llm = llm
-        self.memory = memory
+        self.chat_model = chat_model
         self.guardrails = guardrails
         self.session = session
         self.kb = kb
-
-    def respond(self, user_id: str, message: str) -> str:
-        gate_in = self.guardrails.check_input(message)
-        if not gate_in.allowed:
-            refusal = gate_in.refusal or DEFAULT_REFUSAL
-            self.memory.write(user_id, message, refusal)
-            return refusal
-
-        self.memory.read(user_id, message)
-        answer = self._handle(user_id, message)
-
-        gate_out = self.guardrails.check_output(answer)
-        if not gate_out.allowed:
-            answer = gate_out.refusal or DEFAULT_REFUSAL
-
-        self.memory.write(user_id, message, answer)
-        return answer
-
-    # --- routage déterministe ------------------------------------------------
-
-    def _handle(self, user_id: str, message: str) -> str:
-        low = message.lower()
-        order = ORDER_RE.search(message)
-        order_id = order.group(0) if order else None
-        confirmed = any(c in low for c in _CONFIRM)
-
-        if order_id and "annul" in low:
-            return self._confirm_or_act(
-                confirmed, "annuler", order_id,
-                lambda: tools.cancel_order(self.session, order_id, user_id),
-            )
-        if order_id and "adresse" in low:
-            return self._confirm_or_act(
-                confirmed, "modifier l'adresse de", order_id,
-                lambda: tools.update_shipping_address(
-                    self.session, order_id, user_id, {"line1": "(à préciser)"}
-                ),
-            )
-        if order_id and "taille" in low and any(w in low for w in ("chang", "modif", "tromp", "erreur")):
-            size = SIZE_RE.search(message)
-            new_size = size.group(1) if size else "M"
-            return self._confirm_or_act(
-                confirmed, f"changer la taille (vers {new_size}) de", order_id,
-                lambda: tools.update_order_item(self.session, order_id, user_id, new_size),
-            )
-        if order_id and any(w in low for w in ("retour", "échange", "echange", "renvoyer")):
-            return self._confirm_or_act(
-                confirmed, "ouvrir un retour pour", order_id,
-                lambda: tools.create_return(self.session, order_id, user_id, "Demande client"),
-            )
-        if order_id and "rembours" in low:
-            amount_match = AMOUNT_RE.search(message)
-            amount = float(amount_match.group(1).replace(",", ".")) if amount_match else 0.0
-            return self._confirm_or_act(
-                confirmed, f"rembourser {amount:.0f}€ sur", order_id,
-                lambda: tools.trigger_refund(self.session, order_id, user_id, amount, "Demande client"),
-            )
-
-        if order_id and any(w in low for w in ("suivi", "colis", "livr", "transport", "track")):
-            return self._format_tracking(tools.track_shipment(self.session, order_id, user_id))
-        if order_id:
-            return self._format_order(tools.get_order(self.session, order_id, user_id))
-
-        if any(w in low for w in ("dispo", "stock", "reste", "en taille")):
-            return self._handle_stock(message, low)
-
-        if any(k in low for k in _FAQ_KEYWORDS):
-            return self._format_kb(tools.search_kb(self.kb, message))
-
-        return self.llm.invoke(SYSTEM_PROMPT, "", message)
-
-    def _confirm_or_act(self, confirmed: bool, label: str, order_id: str, action) -> str:
-        if not confirmed:
-            return (
-                f"Pour {label} la commande {order_id}, pouvez-vous confirmer ? "
-                "Répondez « je confirme »."
-            )
-        result = action()
-        if result.get("error"):
-            return f"Je ne trouve pas la commande {order_id} à votre nom."
-        if result.get("action") == "escalate":
-            return (
-                f"Cette demande sur la commande {order_id} dépasse ce que je peux faire seul "
-                "(commande déjà partie ou montant trop élevé). Je transmets à un conseiller."
-            )
-        return f"C'est fait pour la commande {order_id} ({result.get('action')})."
-
-    def _handle_stock(self, message: str, low: str) -> str:
-        ref = self._find_ref(low)
-        size = SIZE_RE.search(message)
-        if not ref or not size:
-            return "Pouvez-vous préciser la référence du maillot et la taille souhaitée ?"
-        result = tools.check_stock(self.session, ref, size.group(1))
-        if result.get("error"):
-            return "Je ne connais pas cette référence dans notre catalogue."
-        if result["available"]:
-            return f"Le maillot {result['title']} en taille {result['size']} est disponible."
-        return f"Le maillot {ref} en taille {result['size']} est indisponible (épuisé)."
-
-    def _find_ref(self, low: str) -> str | None:
-        for alias, ref in _ALIASES.items():
-            if alias in low:
-                return ref
-        if self.session is not None:
-            from .db import Product
-            from .tools._common import select
-
-            for (ref,) in self.session.execute(select(Product.ref)).all():
-                if ref.lower() in low:
-                    return ref
-        return None
-
-    @staticmethod
-    def _format_order(result: dict) -> str:
-        if result.get("error"):
-            return "Je ne trouve pas cette commande à votre nom."
-        return f"Votre commande {result['order_id']} est au statut « {result['status']} »."
-
-    @staticmethod
-    def _format_tracking(result: dict) -> str:
-        if result.get("error"):
-            return "Je ne trouve pas cette commande à votre nom."
-        if not result.get("tracking_number"):
-            return f"La commande {result['order_id']} n'est pas encore expédiée."
-        return (
-            f"Votre colis {result['tracking_number']} ({result['carrier']}) est attendu vers "
-            f"{result['estimated_delivery']}."
+        self.checkpointer: BaseCheckpointSaver = checkpointer or get_checkpointer()
+        self.store = store if store is not None else get_fact_store()
+        self.extractor: Extractor = extractor if extractor is not None else get_extractor()
+        self.tracer: Tracer = tracer if tracer is not None else get_tracer()
+        # Fetched once per Agent lifetime, like the tracer above: the Langfuse
+        # SDK caches the underlying call, so there is nothing to gain from
+        # refetching per turn.
+        self.prompt: SystemPrompt = self.tracer.get_prompt(
+            SYSTEM_PROMPT_NAME, fallback=SYSTEM_PROMPT_FALLBACK
         )
 
-    @staticmethod
-    def _format_kb(result: dict) -> str:
-        if not result.get("found"):
-            return "Je n'ai pas trouvé cette information dans notre FAQ."
-        top = result["results"][0]
-        return f"D'après notre FAQ ({top['source']}) : {top['snippet']}"
+    def respond(self, user_id: str, message: str, *, turn_log: TurnLog | None = None) -> str:
+        """Answer one turn. Pass a `turn_log` to record what ran (demo panel only);
+        without one the pipeline behaves exactly as before and costs nothing."""
+        gate_in = self.guardrails.check_input(message, turn_log=turn_log)
+        if not gate_in.allowed:
+            # Counted so the blocking rate stays measurable, but the offending
+            # message never leaves the process: only its verdict does. Wrapped
+            # like the main path below: end() is idempotent, so a raise between
+            # start_turn and end must still close the turn rather than leaking
+            # its OTel context into the next call on this thread.
+            blocked = self.tracer.start_turn(user_id, "[blocked input]")
+            try:
+                blocked.end(
+                    answer="[refused]",
+                    guardrail_in=gate_in.action,
+                    guardrail_in_category=gate_in.category,
+                )
+            finally:
+                blocked.end(answer="[unhandled error]", error=True)
+            return gate_in.refusal or DEFAULT_REFUSAL
+
+        # Masking keeps the pipeline going on a sanitized message: the secret never
+        # reaches the LLM, the memory, the checkpoint or the logs.
+        safe_message = (
+            gate_in.sanitized
+            if gate_in.action == "mask" and gate_in.sanitized is not None
+            else message
+        )
+
+        # An internal TurnLog is the source of the escalation and tool-error
+        # metrics. Built only when the tracer would use it, so the offline path
+        # keeps costing nothing.
+        if turn_log is None and self.tracer.records:
+            turn_log = TurnLog()
+        turn = self.tracer.start_turn(user_id, safe_message)
+        try:
+            answer = agent_graph.answer(
+                self.session,
+                user_id,
+                self.kb,
+                safe_message,
+                chat_model=self.chat_model,
+                checkpointer=self.checkpointer,
+                thread_id=user_id,
+                store=self.store,
+                turn_log=turn_log,
+                traced_turn=turn,
+                prompt=self.prompt,
+            )
+
+            # Memory extraction enriches the next turn; it is not what the customer
+            # asked for, and by this point `answer` is already computed. The
+            # production extractor runs LangMem over a real model, so a schema
+            # mismatch, a rate limit or a library bug there must not discard a
+            # perfectly good reply — the turn degrades to "no new facts learned".
+            facts, extraction_failed = self._extract_facts(user_id, safe_message)
+            if turn_log is not None:
+                turn_log.add(
+                    "memory",
+                    "extract",
+                    "error" if extraction_failed else ("written" if facts else "nothing"),
+                    count=len(facts),
+                    keys=[f.key for f in facts],
+                )
+
+            gate_out = self.guardrails.check_output(
+                answer, identity=self._identity(user_id), turn_log=turn_log
+            )
+            if not gate_out.allowed:
+                answer = gate_out.refusal or DEFAULT_REFUSAL
+
+            escalated, tool_errors = _tool_signals(turn_log)
+            turn.end(
+                answer=answer,
+                guardrail_in=gate_in.action,
+                guardrail_in_category=gate_in.category,
+                guardrail_out=gate_out.action,
+                guardrail_out_category=gate_out.category,
+                escalated=escalated,
+                tool_errors=tool_errors,
+                facts_written=len(facts),
+                extraction_failed=extraction_failed,
+            )
+            return answer
+        finally:
+            # A raise between start_turn and end would otherwise leave the span
+            # open and its context vars leaking into the next turn. end() is
+            # idempotent, so the normal path above is unaffected by this second
+            # call.
+            turn.end(answer="[unhandled error]", error=True)
+
+    def _extract_facts(self, user_id: str, message: str) -> tuple[list[Fact], bool]:
+        """Extract and store durable facts. Returns (facts, failed).
+
+        Never raises: the caller already holds the answer, and losing it to a
+        best-effort enrichment step is a worse outcome than losing the facts.
+        The catch is deliberately broad — the production extractor drives a real
+        model through LangMem, so the failure modes are open-ended.
+
+        The failure is logged and surfaced on the turn (`extract` step outcome,
+        `extraction_failed` metadata) rather than swallowed: an extractor that
+        quietly stops learning looks exactly like a customer who said nothing
+        memorable, which is its own kind of bug.
+        """
+        try:
+            facts = list(self.extractor.extract(user_id, [HumanMessage(content=message)]))
+        except Exception:
+            logger.exception("Memory extraction failed for %s; the turn continues", user_id)
+            return [], True
+        for fact in facts:
+            self.store.write(fact)
+        return facts, False
+
+    def _identity(self, user_id: str) -> Identity:
+        """Build the session customer's identity allow-list (email) for the output
+        leak check. Returns an empty identity when unavailable (offline/tests)."""
+        if self.session is None:
+            return Identity()
+        try:
+            from .db import Customer
+
+            customer = self.session.get(Customer, user_id)
+        except Exception:
+            return Identity()
+        return Identity(email=customer.email if customer is not None else None)
+
+    def get_state(self, user_id: str):
+        """Return the conversation messages retained for a user (traceability)."""
+        return agent_graph.get_state(self.checkpointer, user_id)
+
+    def inspect_memory(self, user_id: str):
+        """Return the durable facts retained for a user (R6 traceability)."""
+        return self.store.all(user_id)
 
 
 def build_default_agent(session=None, kb=None) -> Agent:
     """Assemble un agent avec composants par défaut, base et FAQ."""
     from .db import session_factory
     from .kb_store import get_kb
+    from .llm import get_chat_model
 
     if session is None:
         session = session_factory()()
     if kb is None:
         kb = get_kb()
     return Agent(
-        llm=get_llm(),
-        memory=MemoryManager(),
+        chat_model=get_chat_model(),
         guardrails=GuardrailEngine(),
         session=session,
         kb=kb,

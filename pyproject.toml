@@ -9,6 +9,8 @@ dependencies = [
     "sqlalchemy>=2.0,<2.1",
     "psycopg[binary]>=3.1,<3.3",
     "alembic>=1.13,<2",
+    "langchain>=1.2,<2.0",
+    "langchain-core>=1.0,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -19,10 +21,21 @@ vector = [
 ]
 # LLM via Azure AI Inference (Kimi-K2.6).
 llm = [
-    "langchain>=1.2,<2.0",
-    "langchain-core>=1.0,<2.0",
     "langchain-azure-ai>=1.0,<2.0",
     "azure-ai-inference>=1.0.0b9",
+    "langmem>=0.0.1,<0.1",
+]
+# Observabilité prod : traces, latence et coût par conversation (Langfuse).
+# v4 est basé sur OpenTelemetry — son API diffère de v2/v3.
+obs = [
+    "langfuse>=4,<5",
+]
+# Interface de démonstration web (chat + garde-fous + mémoire), câblée sur la
+# stack prod. Tire les backends réels (Chroma, Azure) + le checkpointer Postgres.
+demo = [
+    "streamlit>=1.30,<2",
+    "langgraph-checkpoint-postgres>=2,<3",
+    "langfuse>=4,<5",
 ]
 
 [dependency-groups]

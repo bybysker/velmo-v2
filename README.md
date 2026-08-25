@@ -7,7 +7,7 @@ Assistant de support pour **Velmo**, boutique en ligne de maillots de foot colle
 - Outils métier connectés à la base : commandes, suivi, stock, retours, remboursements, escalade
 - Garde-fous métier intégrés : isolation par client, blocage des modifications après expédition, plafond de remboursement (50 €) avec escalade
 - FAQ par recherche sémantique (RAG) sur la base de connaissances Velmo
-- Mémoire durable et isolée par client (à construire)
+- Mémoire durable et isolée par client : extraction automatique des faits durables (FactStore Chroma/local), droit à l'oubli (RGPD) et inspection
 - Garde-fous de contenu en entrée/sortie (à construire)
 - Chaîne qualité MLOps : évaluation, note globale, seuil bloquant en CI (à construire)
 
@@ -49,6 +49,34 @@ Velmo : D'après notre FAQ (frais-de-port.md) : France métropolitaine : 6,90 �
 À ce stade l'agent sait parler à la base et à la FAQ, **mais sans mémoire durable,
 sans garde-fous de contenu et sans chaîne qualité** — c'est ce qui reste à construire.
 
+## Graphe de l'agent
+
+`src/velmo/agent_graph.py` assemble l'agent comme un `StateGraph` LangGraph à
+deux nœuds, compilé avec un checkpointer (mémoire court terme, thread_id =
+`user_id`) qui charge/persiste l'historique à chaque tour :
+
+```mermaid
+flowchart TD
+    start([message utilisateur]) --> det["deterministic_node<br/>routage regex (velmo.routing)<br/>appelle les outils métier, sans LLM"]
+    det -- intention reconnue --> fin([fin])
+    det -- rien ne matche --> llm["llm_node<br/>agent ReAct (create_agent)<br/>outillé, fenêtre glissante 30 messages"]
+    llm --> fin
+
+    cp[("checkpointer<br/>historique complet par thread_id")]
+    cp -. charge / persiste .- det
+    cp -. charge / persiste .- llm
+```
+
+- **`deterministic_node`** : chemin rapide par expressions régulières (numéro
+  de commande, mots-clés d'intention). S'il produit une réponse, le graphe
+  s'arrête directement (`route` renvoie `END`).
+- **`llm_node`** : atteint uniquement si aucune règle ne matche. Agent ReAct
+  outillé avec les 10 outils métier, dont le prompt est borné aux 30 derniers
+  messages (`window_messages`) — la persistance, elle, garde tout l'historique.
+- Le **checkpointer** (`InMemorySaver` hors-ligne, `PostgresSaver` si `DB_URL`)
+  n'est pas un nœud du graphe : c'est l'état compilé (`graph.compile(checkpointer=...)`),
+  lu et écrit automatiquement à chaque `graph.invoke`, keyé par `thread_id`.
+
 ## Layout
 
 ```
@@ -59,7 +87,7 @@ src/velmo/
   db.py             Schéma SQLAlchemy + sessions
   sampledata.py     Jeu de données de référence
   tools/            10 outils métier (accès Postgres + FAQ)
-  memory/           Mémoire court + long terme (à construire)
+  memory/           Mémoire court terme (checkpointer) + long terme (FactStore, faits, oubli, inspection)
   guardrails/       Garde-fous de contenu entrée/sortie (à construire)
   mlops/            Évaluation, note globale, seuil, rapport (à construire)
 docs/reco_expert.md Note de recommandations (stack + exigences)
